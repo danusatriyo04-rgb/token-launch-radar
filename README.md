@@ -1,5 +1,11 @@
 # Token Radar — make.fun `token-radar-01` entry
 
+[![make.fun · token-radar-01](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+[![rank](https://make.fun/badge/token-radar-01/danusatriyo04-rgb/token-launch-radar/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+[![reward](https://make.fun/badge/token-radar-01/danusatriyo04-rgb/token-launch-radar/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+
+Built for the [make.fun token launch radar bounty](https://make.fun/bounty/token-radar-01).
+
 A launch radar for protocols that record no token yet: **every rankable pre-token protocol in the
 sealed DefiLlama snapshot is ranked** (198 of 758; the 40-protocol watchlist is covered 40/40 and
 treated as a floor, never a ceiling), each with a probability-weighted implied value and a concrete,
