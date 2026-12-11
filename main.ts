@@ -63,7 +63,16 @@ function copyFiles(from: string, to: string): string[] {
 }
 
 const dash = copyFiles(join(here, 'dashboard'), join(out, 'dashboard'));
-const shots = copyFiles(join(here, 'screenshots'), join(out, 'screenshots'));
+let shots = copyFiles(join(here, 'screenshots'), join(out, 'screenshots'));
+if (shots.length < 3) {
+  // Fallback: screenshots uploaded at the repository root (web upload) instead of screenshots/.
+  mkdirSync(join(out, 'screenshots'), { recursive: true });
+  for (const name of readdirSync(here)) {
+    if (!/\.(png|jpe?g)$/i.test(name) || shots.includes(name)) continue;
+    copyFileSync(join(here, name), join(out, 'screenshots', name));
+    shots.push(name);
+  }
+}
 if (shots.length < 3) {
   process.stderr.write(`token radar: screenshots/ holds ${shots.length} image(s): hand in 3 (board, detail, filtered)\n`);
   process.exit(1);
