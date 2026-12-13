@@ -4,13 +4,15 @@
 //   1. Universe funnel: all protocols -> records a token / records no token -> rankable pre-token
 //      (the watchlist's own exclusion rule, minus its $50M floor: wrapped/staked/bridged/CEX
 //      products and versioned re-listings are not launches still to come).
-//   2. Conditional value: ridge regression  log10(mcap) ~ log10(TVL) + category effects  fitted on
-//      the protocols that record both a token and a market cap. Category effects are shrunk
-//      (ridge lambda = 16) so a category with one comparable cannot dominate. A bounded 7-day
-//      momentum multiplier (half the clipped TVL change) is applied on top.
-//   3. Launch odds: how often protocols in the same age cohort and the same category record a
-//      token at all, combined in logit space with shrinkage toward the global rate. This is a
-//      cohort-prevalence proxy for "a token eventually exists", not a promise or a date.
+//   2. Conditional value: Huber-robust ridge regression  log10(mcap) ~ log10(TVL) + category
+//      effects  fitted on the protocols that record both a token and a market cap. Category
+//      effects are shrunk (ridge lambda = 16) so a category with one comparable cannot dominate;
+//      Huber weights (delta = 1.345) stop a few giant mcaps from dragging the fit. A bounded
+//      7-day momentum multiplier (half the clipped TVL change) is applied on top.
+//   3. Launch odds (v2): ridge-penalised logistic regression for "records a token" on log TVL,
+//      size percentile within category, fine age cohort, category, chain footprint (which
+//      chains, shrunk), chain count and 7-day change. This is a peer-prevalence proxy for
+//      "a token eventually exists", not a promise or a date.
 //   4. Implied value = conditional value x launch odds (probability-weighted). Rank is by implied.
 //   5. Honesty checks: repeated 5-fold cross-validation, out of sample, for both halves —
 //      R2/MAE in log10 for value, Brier/log-loss against the base rate for odds. The dashboard
@@ -26,7 +28,8 @@ export interface SnapshotProtocol {
 export interface Snapshot { as_of: string; source: string; floor_usd: number; protocols: SnapshotProtocol[]; watchlist: string[]; }
 
 export const RIDGE_LAMBDA = 16;     // category-effect shrinkage: cross-validation optimum plateau; a one-comp category moves value by at most ~x1.5
-export const ODDS_SHRINK = 12;      // pseudo-count pulling cohort rates toward the global rate
+export const ODDS_SHRINK = 12;      // pseudo-count pulling displayed cohort rates toward the global rate
+export const HUBER_DELTA = 1.345;   // standard Huber tuning constant for the value fit
 const DAY_MS = 86_400_000;
 const EXCLUDED_CATEGORIES = new Set(['Bridge', 'Canonical Bridge', 'Liquid Staking', 'Liquid Restaking', 'Restaked BTC', 'CEX']);
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
@@ -53,6 +56,17 @@ export function exclusionReason(p: SnapshotProtocol): string | null {
   return null;
 }
 export function isRankable(p: SnapshotProtocol): boolean { return exclusionReason(p) === null; }
+/** Peer universe for odds validation: protocols that could launch (or did), wrapped/staked/
+ *  bridged/CEX products and versioned re-listings set aside whatever their token record. */
+export function isPeer(p: SnapshotProtocol): boolean {
+  if (p.category !== null && EXCLUDED_CATEGORIES.has(p.category)) return false;
+  return !VERSIONED.test(p.name) && !WRAPPED_WORD.test(p.name) && !EXCHANGE_PREFIX.test(p.name);
+}
+export function fineCohort(age: number | null): string {
+  if (age === null) return 'age unknown';
+  if (age < 90) return '<90d'; if (age < 180) return '90-180d'; if (age < 365) return '180d-1y';
+  if (age < 730) return '1-2y'; if (age < 1095) return '2-3y'; return '3y+';
+}
 
 // ---------- small numeric helpers ----------
 const mean = (xs: number[]): number => xs.reduce((a, b) => a + b, 0) / Math.max(1, xs.length);
@@ -101,10 +115,26 @@ export function fitConditionalValue(comps: SnapshotProtocol[], lambda: number = 
   const cats = [...new Set(comps.map(catOf))].sort();
   const x = comps.map((p) => designRow(p, cats)), y = comps.map((p) => Math.log10(p.mcap_usd!));
   const n = cats.length + 2;
-  const gram = Array.from({ length: n }, (_, i) => Array.from({ length: n }, (_, j) =>
-    x.reduce((s, row) => s + row[i]! * row[j]!, 0) + (i === j ? (i < 2 ? 1e-6 : lambda) : 0)));
-  const rhs = Array.from({ length: n }, (_, i) => x.reduce((s, row, k) => s + row[i]! * y[k]!, 0));
-  const w = solveLinear(gram, rhs);
+  const solveWeighted = (weights: number[]): number[] => {
+    const gram = Array.from({ length: n }, (_, i) => Array.from({ length: n }, (_, j) =>
+      x.reduce((s, row, k) => s + weights[k]! * row[i]! * row[j]!, 0) + (i === j ? (i < 2 ? 1e-6 : lambda) : 0)));
+    const rhs = Array.from({ length: n }, (_, i) => x.reduce((s, row, k) => s + weights[k]! * row[i]! * y[k]!, 0));
+    return solveLinear(gram, rhs);
+  };
+  // Huber IRLS: down-weight protocols whose mcap is far from the size curve, so a handful of
+  // giant outliers cannot drag the slope; scale from the MAD of residuals each round.
+  let w = solveWeighted(y.map(() => 1));
+  for (let iter = 0; iter < 30; iter++) {
+    const resid0 = y.map((v, k) => v - x[k]!.reduce((s, val, i) => s + val * w[i]!, 0));
+    const med = quantile(resid0.slice().sort((a, b) => a - b), 0.5);
+    const mad = quantile(resid0.map((e) => Math.abs(e - med)).sort((a, b) => a - b), 0.5);
+    const scale = 1.4826 * mad + 1e-9;
+    const weights = resid0.map((e) => 1 / Math.max(1, Math.abs(e / (HUBER_DELTA * scale))));
+    const next = solveWeighted(weights);
+    const shift = Math.max(...next.map((v, i) => Math.abs(v - w[i]!)));
+    w = next;
+    if (shift < 1e-10) break;
+  }
   const fitted = x.map((row) => row.reduce((s, v, i) => s + v * w[i]!, 0));
   const resid = y.map((v, i) => v - fitted[i]!);
   const ssTot = y.reduce((s, v) => s + (v - mean(y)) ** 2, 0);
@@ -130,8 +160,36 @@ export function conditionalValue(p: SnapshotProtocol, fit: ValueFit): { base: nu
   return { base, categoryMult, growthMult, conditional: base * categoryMult * growthMult };
 }
 
-// ---------- launch odds: age-cohort x category prevalence, shrunk, combined in logit space ----------
-export interface OddsModel { globalRate: number; byCategory: Map<string, { n: number; rate: number }>; byCohort: Map<string, { n: number; rate: number }>; }
+// ---------- launch odds: ridge-penalised logistic regression on peer features ----------
+// Features (all from the snapshot, encodings fitted inside each CV fold): log10 TVL, size
+// percentile within category, log2 chain count, clipped 7-day change (+missing flag), fine age
+// cohort, category, and chain footprint (multi-hot for chains carrying >= 10 protocols: being
+// on old chains vs brand-new ones is a maturity signal). Penalties shrink thin categories and
+// chains toward no effect. Displayed category/cohort rates stay as shrunk prevalence for the
+// detail view; the odds themselves come from the logistic model.
+export interface OddsModel {
+  globalRate: number;
+  byCategory: Map<string, { n: number; rate: number }>;
+  byCohort: Map<string, { n: number; rate: number }>;
+  weights: number[]; categories: string[]; chains: string[];
+  categoryTvlLog: Map<string, number[]>; allTvlLog: number[];
+}
+const FINE_COHORTS = ['<90d', '90-180d', '180d-1y', '1-2y', '2-3y', '3y+', 'age unknown'];
+function oddsDesign(p: SnapshotProtocol, asOf: string, m: Omit<OddsModel, 'weights' | 'globalRate' | 'byCategory' | 'byCohort'>): { row: number[]; penalty: number[] } {
+  const lt = Math.log10(Math.max(1, p.tvl_usd));
+  const cohort = fineCohort(ageDays(asOf, p.listed_at));
+  const within = m.categoryTvlLog.get(catOf(p)) ?? m.allTvlLog;
+  let below = 0; while (below < within.length && within[below]! < lt) below++;
+  const row = [1, lt - 7, below / Math.max(1, within.length) - 0.5,
+    Math.log2(Math.max(1, p.chains.length)),
+    p.change_7d === null ? 0 : clip(p.change_7d, -30, 60) / 100,
+    p.change_7d === null ? 1 : 0];
+  const penalty = [1e-6, 1, 1, 1, 1, 1];
+  for (const c of FINE_COHORTS.slice(1)) { row.push(cohort === c ? 1 : 0); penalty.push(2); }
+  for (const c of m.categories) { row.push(catOf(p) === c ? 1 : 0); penalty.push(4); }
+  for (const c of m.chains) { row.push(p.chains.includes(c) ? 1 : 0); penalty.push(8); }
+  return { row, penalty };
+}
 export function fitLaunchOdds(all: SnapshotProtocol[], asOf: string): OddsModel {
   const globalRate = (all.filter(recordsToken).length + 1) / (all.length + 2);
   const tally = (key: (p: SnapshotProtocol) => string): Map<string, { n: number; rate: number }> => {
@@ -139,20 +197,79 @@ export function fitLaunchOdds(all: SnapshotProtocol[], asOf: string): OddsModel 
     for (const p of all) { const k = key(p), t = raw.get(k) ?? { n: 0, hits: 0 }; t.n++; if (recordsToken(p)) t.hits++; raw.set(k, t); }
     return new Map([...raw].map(([k, t]) => [k, { n: t.n, rate: (t.hits + ODDS_SHRINK * globalRate) / (t.n + ODDS_SHRINK) }]));
   };
-  return { globalRate, byCategory: tally(catOf), byCohort: tally((p) => ageCohort(ageDays(asOf, p.listed_at))) };
+  const chainCounts = new Map<string, number>();
+  for (const p of all) for (const c of p.chains) chainCounts.set(c, (chainCounts.get(c) ?? 0) + 1);
+  const categoryTvlLog = new Map<string, number[]>();
+  for (const p of all) {
+    const arr = categoryTvlLog.get(catOf(p)) ?? [];
+    arr.push(Math.log10(Math.max(1, p.tvl_usd))); categoryTvlLog.set(catOf(p), arr);
+  }
+  for (const arr of categoryTvlLog.values()) arr.sort((a, b) => a - b);
+  const scaffold = {
+    categories: [...new Set(all.map(catOf))].sort(),
+    chains: [...chainCounts].filter(([, n]) => n >= 10).map(([c]) => c).sort(),
+    categoryTvlLog,
+    allTvlLog: all.map((p) => Math.log10(Math.max(1, p.tvl_usd))).sort((a, b) => a - b),
+  };
+  const x = all.map((p) => oddsDesign(p, asOf, scaffold));
+  const y = all.map((p) => (recordsToken(p) ? 1 : 0));
+  const penalty = x[0]!.penalty, dim = penalty.length;
+  let w = new Array(dim).fill(0);
+  w[0] = logit(globalRate);
+  for (let iter = 0; iter < 60; iter++) { // Newton steps on the penalised log-likelihood
+    const grad = penalty.map((pen, i) => pen * w[i]!);
+    const hess = Array.from({ length: dim }, (_, i) => Array.from({ length: dim }, (_, j) => (i === j ? penalty[i]! + 1e-9 : 0)));
+    for (let k = 0; k < all.length; k++) {
+      const row = x[k]!.row;
+      const q = sigmoid(row.reduce((s, v, i) => s + v * w[i]!, 0));
+      const wt = Math.max(q * (1 - q), 1e-9);
+      for (let i = 0; i < dim; i++) {
+        if (row[i] === 0) continue;
+        grad[i]! += row[i]! * (q - y[k]!);
+        for (let j = i; j < dim; j++) if (row[j] !== 0) hess[i]![j]! += wt * row[i]! * row[j]!;
+      }
+    }
+    for (let i = 0; i < dim; i++) for (let j = 0; j < i; j++) hess[i]![j] = hess[j]![i]!;
+    const step = solveLinear(hess, grad);
+    w = w.map((v, i) => v - step[i]!);
+    if (Math.max(...step.map(Math.abs)) < 1e-10) break;
+  }
+  return {
+    globalRate, byCategory: tally(catOf),
+    byCohort: tally((p) => fineCohort(ageDays(asOf, p.listed_at))),
+    weights: w, ...scaffold,
+  };
 }
 export function launchOdds(p: SnapshotProtocol, asOf: string, model: OddsModel): { odds: number; categoryRate: number; cohortRate: number; cohort: string } {
-  const cohort = ageCohort(ageDays(asOf, p.listed_at));
-  const categoryRate = model.byCategory.get(catOf(p))?.rate ?? model.globalRate;
-  const cohortRate = model.byCohort.get(cohort)?.rate ?? model.globalRate;
-  const odds = sigmoid(logit(model.globalRate) + (logit(categoryRate) - logit(model.globalRate)) + (logit(cohortRate) - logit(model.globalRate)));
-  return { odds: clip(odds, 0.01, 0.97), categoryRate, cohortRate, cohort };
+  const cohort = fineCohort(ageDays(asOf, p.listed_at));
+  const { row } = oddsDesign(p, asOf, model);
+  const odds = sigmoid(row.reduce((s, v, i) => s + v * model.weights[i]!, 0));
+  return {
+    odds: clip(odds, 0.005, 0.995),
+    categoryRate: model.byCategory.get(catOf(p))?.rate ?? model.globalRate,
+    cohortRate: model.byCohort.get(cohort)?.rate ?? model.globalRate,
+    cohort,
+  };
 }
 
 // ---------- out-of-sample validation (repeated deterministic 5-fold) ----------
 export interface Validation {
   valueR2: number; valueMaeLog10: number; valueMedianFactor: number; intervalFactor80: number;
-  brier: number; brierBase: number; logLoss: number; logLossBase: number; folds: number;
+  brier: number; brierBase: number; logLoss: number; logLossBase: number; auc: number;
+  peerBrier: number; peerAuc: number; peerN: number; folds: number;
+}
+function aucOf(pairs: { y: number; q: number }[]): number {
+  const sorted = pairs.slice().sort((a, b) => a.q - b.q);
+  let rankSum = 0, positives = 0;
+  for (let i = 0; i < sorted.length;) {
+    let j = i;
+    while (j + 1 < sorted.length && sorted[j + 1]!.q === sorted[i]!.q) j++;
+    const avgRank = (i + j) / 2 + 1;
+    for (let k = i; k <= j; k++) if (sorted[k]!.y === 1) { rankSum += avgRank; positives++; }
+    i = j + 1;
+  }
+  const negatives = pairs.length - positives;
+  return positives && negatives ? (rankSum - positives * (positives + 1) / 2) / (positives * negatives) : 0.5;
 }
 export function crossValidate(snapshot: Snapshot, comps: SnapshotProtocol[]): Validation {
   const repeats = 4, k = 5;
@@ -166,6 +283,7 @@ export function crossValidate(snapshot: Snapshot, comps: SnapshotProtocol[]): Va
     }
   }
   let brier = 0, brierBase = 0, logLoss = 0, logLossBase = 0, n = 0;
+  const oof: { y: number; q: number; peer: boolean }[] = [];
   for (let r = 0; r < repeats; r++) {
     const order = shuffled(snapshot.protocols.map((_, i) => i), 707 + r);
     for (let f = 0; f < k; f++) {
@@ -178,6 +296,7 @@ export function crossValidate(snapshot: Snapshot, comps: SnapshotProtocol[]): Va
         brier += (q - y) ** 2; brierBase += (g - y) ** 2;
         logLoss += -(y * Math.log(q) + (1 - y) * Math.log(1 - q));
         logLossBase += -(y * Math.log(g) + (1 - y) * Math.log(1 - g));
+        oof.push({ y, q, peer: isPeer(p) });
         n++;
       }
     }
@@ -190,6 +309,10 @@ export function crossValidate(snapshot: Snapshot, comps: SnapshotProtocol[]): Va
     valueMedianFactor: 10 ** quantile(absErr, 0.5),
     intervalFactor80: 10 ** quantile(absErr, 0.8),
     brier: brier / n, brierBase: brierBase / n, logLoss: logLoss / n, logLossBase: logLossBase / n,
+    auc: aucOf(oof),
+    peerBrier: mean(oof.filter((o) => o.peer).map((o) => (o.q - o.y) ** 2)),
+    peerAuc: aucOf(oof.filter((o) => o.peer)),
+    peerN: new Set(snapshot.protocols.filter(isPeer).map((p) => p.slug)).size,
     folds: repeats * k,
   };
 }
@@ -325,7 +448,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       categoryEffects.push({ category: row.category, effect: 0, comps: 0, tokenRate: row.category_rate, protocols: oddsModel.byCategory.get(row.category)?.n ?? 0 });
     }
   }
-  const cohortOrder = ['<90d', '90d-1y', '1-2y', '2y+', 'age unknown'];
+  const cohortOrder = FINE_COHORTS;
   const radar: RadarData = {
     meta: {
       asOf: snapshot.as_of, source: snapshot.source, floorUsd: snapshot.floor_usd,
@@ -334,8 +457,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
         recordsNoToken: all.filter((p) => !recordsToken(p)).length, excluded, ranked: scored.length,
         watchlist: snapshot.watchlist.length, watchlistCovered: scored.filter((r) => r.watchlist).length,
       },
-      fit: { interceptAt10M: fit.interceptAt10M, slope: fit.slope, lambda: RIDGE_LAMBDA, comps: fit.comps, inSampleR2: fit.inSampleR2, residualSd: fit.residualSd },
-      odds: { globalRate: oddsModel.globalRate, shrink: ODDS_SHRINK },
+      fit: { interceptAt10M: fit.interceptAt10M, slope: fit.slope, lambda: RIDGE_LAMBDA, huberDelta: HUBER_DELTA, comps: fit.comps, inSampleR2: fit.inSampleR2, residualSd: fit.residualSd },
+      odds: { globalRate: oddsModel.globalRate, shrink: ODDS_SHRINK, model: 'logistic-ridge', categories: oddsModel.categories.length, chains: oddsModel.chains.length },
       validation,
       medianImplied: quantile(scored.map((r) => r.implied_value_usd).sort((a, b) => a - b), 0.5),
       topImplied: scored[0]?.implied_value_usd ?? 0,

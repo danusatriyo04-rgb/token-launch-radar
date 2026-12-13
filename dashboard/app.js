@@ -2,8 +2,10 @@
    Data: window.RADAR from ../data.js, written by main.ts from the sealed snapshot.
    Model in one line: implied value = conditional value x launch odds, where
      conditional = 10^(a + b*(log10 TVL - 7)) * categoryMult * growthMult
-       ridge log-log fit on protocols recording a token + market cap, category effects shrunk;
-     launch odds = cohort prevalence (age cohort x category, shrunk, combined in logit space).
+       Huber-robust ridge log-log fit on protocols recording a token + market cap, category
+       effects shrunk;
+     launch odds = ridge-penalised logistic regression on log TVL, size percentile within
+       category, fine age cohort, category, chain footprint/count and 7-day change (v2).
    Views: board (sortable/filterable), per-protocol detail drawer, model view with the fit,
    out-of-sample validation and a weight sandbox that re-ranks live. Hash routes make every
    view linkable: #/board, #/model, #/p/<slug>, #/board?cat=Dexs&watch=1&chain=Solana&q=... */
@@ -56,7 +58,7 @@ function headerHtml() {
   const stat = (k, val, cls, sub) => '<div class="stat"><div class="k">' + k + '</div><div class="v ' + cls + '">' + val + '</div><div class="s">' + sub + '</div></div>';
   return '<header class="top">' + logoSvg()
     + '<div><h1>TOKEN<span class="thin">RADAR</span></h1>'
-    + '<div class="tagline">Every protocol that records no token and could still launch one, ranked by probability-weighted implied value — with a costed farm plan for each.</div></div>'
+    + '<div class="tagline">v2 — every protocol that records no token and could still launch one (198 of 758; watchlist 40/40), ranked by probability-weighted implied value, with a costed farm plan for each. Odds Brier ' + v.brier.toFixed(3) + ' / AUC ' + v.auc.toFixed(3) + ' out-of-sample.</div></div>'
     + '<nav class="tabs"><button data-view="board" class="' + (state.view === 'board' ? 'on' : '') + '">BOARD</button>'
     + '<button data-view="model" class="' + (state.view === 'model' ? 'on' : '') + '">MODEL</button></nav>'
     + '<div class="head-right">snapshot <b>' + esc(M.asOf) + '</b><br>sealed DefiLlama pull<br>no network · no hardcoded names</div></header>'
@@ -66,7 +68,7 @@ function headerHtml() {
     + stat('Top implied value', money(M.topImplied), '', esc(ROWS[0].name) + ' · odds ' + pct(ROWS[0].launch_odds))
     + stat('Median implied', money(M.medianImplied), '', '80% interval spans ×/÷ ' + v.intervalFactor80.toFixed(1))
     + stat('Value model, out-of-sample', 'R² ' + v.valueR2.toFixed(2), 'cyan', 'log10 mcap · median error ×' + v.valueMedianFactor.toFixed(1) + ' · ' + v.folds + ' folds')
-    + stat('Launch odds, out-of-sample', 'Brier ' + v.brier.toFixed(3), 'cyan', 'vs ' + v.brierBase.toFixed(3) + ' base rate · log-loss ' + v.logLoss.toFixed(2) + ' vs ' + v.logLossBase.toFixed(2))
+    + stat('Launch odds, out-of-sample', 'Brier ' + v.brier.toFixed(3), 'cyan', 'AUC ' + v.auc.toFixed(3) + ' · vs ' + v.brierBase.toFixed(3) + ' base · peer-only Brier ' + v.peerBrier.toFixed(3) + ' / AUC ' + v.peerAuc.toFixed(3))
     + '</section>'
     + '<div class="funnel"><span><b>' + f.total + '</b> protocols in snapshot</span><span class="arr">→</span>'
     + '<span><b>' + f.recordsToken + '</b> record a token (' + f.compsWithMcap + ' with mcap = fit set)</span><span class="arr">→</span>'
@@ -75,7 +77,7 @@ function headerHtml() {
     + '<span class="hl">' + f.ranked + ' ranked</span><span class="sep"></span>'
     + '<span>implied = conditional value × launch odds</span></div>'
     + '<div class="modelstrip"><span>fit <b>log₁₀ mcap = ' + M.fit.interceptAt10M.toFixed(2) + ' + ' + M.fit.slope.toFixed(2) + '·(log₁₀ TVL − 7)</b> + shrunk category effect (λ=' + M.fit.lambda + ', n=' + M.fit.comps + ')</span>'
-    + '<span>odds <b>age cohort × category</b> prevalence, shrunk (k=' + M.odds.shrink + '), logit-combined</span>'
+    + '<span>odds <b>logistic ridge</b>: log TVL + size-in-category + fine age cohort + category + chain footprint</span>'
     + '<span>growth <b>½ × clipped 7d TVL change</b></span><span>“records no token” ≠ proof none exists</span></div>';
 }
 
@@ -158,7 +160,7 @@ function detailHtml(r) {
     + '<div class="bigvals">'
     + stat('Implied value', money(r.implied_value_usd), 'lime', 'probability-weighted · rank #' + r.rank)
     + stat('If it launches', money(r.conditional_value_usd), '', 'conditional mcap estimate')
-    + stat('Launch odds', pct(r.launch_odds), 'cyan', 'cohort proxy, not a promise')
+    + stat('Launch odds', pct(r.launch_odds), 'cyan', 'peer logistic model, not a promise')
     + '</div>'
     + '<h3 class="sec">How the value is built</h3><div class="waterfall">'
     + bar('Base fit from TVL ' + money(r.tvl_usd), r.base_usd, '#5ad7f2', money(r.base_usd))
@@ -169,10 +171,12 @@ function detailHtml(r) {
     + '</div>'
     + '<p class="note">80% interval from out-of-sample residuals: <b>' + money(r.interval_lo_usd) + ' – ' + money(r.interval_hi_usd) + '</b>. '
     + 'Token mcap is only weakly tied to TVL (out-of-sample R² ' + M.validation.valueR2.toFixed(2) + ' in log₁₀), so treat the point estimate as a ranking device, not a price target.</p>'
-    + '<h3 class="sec">Launch-odds cohort</h3>'
+    + '<h3 class="sec">Launch odds — peer logistic model</h3>'
     + '<p class="note">Among all snapshot protocols, <b>' + pct(r.category_rate) + '</b> of ' + esc(r.category) + ' and <b>' + pct(r.cohort_rate) + '</b> of the '
-    + esc(r.cohort) + ' age cohort record a token (global ' + pct(M.odds.globalRate) + '). Rates are shrunk toward the global rate (k=' + M.odds.shrink
-    + ') and combined in logit space → <b>' + pct(r.launch_odds) + '</b>. This measures how often peers like this have a token, not when this one will.</p>'
+    + esc(r.cohort) + ' age cohort record a token (global ' + pct(M.odds.globalRate) + ', rates shrunk k=' + M.odds.shrink
+    + '). The odds <b>' + pct(r.launch_odds) + '</b> come from a ridge-penalised logistic regression over log TVL, size percentile within category, '
+    + 'fine age cohort, category, chain footprint (' + esc(r.chains.join(', ')) + ') and 7-day change — out-of-sample Brier '
+    + M.validation.brier.toFixed(3) + ', AUC ' + M.validation.auc.toFixed(3) + '. It measures how often peers like this have a token, not when this one will.</p>'
     + '<h3 class="sec">Farm plan — from $' + r.farm.capital.toLocaleString('en-US') + ', ' + r.farm.weeks + '+ weeks</h3>'
     + '<ol class="farm">' + r.farm.steps.map((s) => '<li><div><div class="act">' + esc(s.action) + '</div>'
       + '<div class="meta">cost: ' + esc(s.cost) + ' · time: ' + esc(s.time) + '</div></div></li>').join('') + '</ol>'
@@ -217,7 +221,7 @@ function categoryTable() {
   return '<table class="mini"><tr><th class="l">Category</th><th>Comps</th><th>Shrunk effect</th><th>Token rate</th><th>n</th></tr>'
     + rows.map(cell).join('') + '</table>'
     + '<p class="note">Ridge λ=' + M.fit.lambda + ' shrinks each category effect toward ×1.00; a category with one comparable barely moves. '
-    + 'Token rate is the shrunk share of the category recording a token — the odds half of the model. Risk Curators are huge by TVL but rarely launch their own token, so the board discounts them; that is the model working, not a bug.</p>';
+    + 'Token rate is the shrunk share of the category recording a token — one input to the logistic odds model. Risk Curators are huge by TVL but rarely launch their own token, so the board discounts them; that is the model working, not a bug.</p>';
 }
 function validationTable() {
   const v = M.validation;
@@ -227,10 +231,13 @@ function validationTable() {
     + row('Value MAE (log₁₀)', v.valueMaeLog10.toFixed(3), '—')
     + row('Median |error| factor', '×' + v.valueMedianFactor.toFixed(1), '—')
     + row('80% interval factor', '×/÷ ' + v.intervalFactor80.toFixed(1), '—')
-    + row('Odds Brier score', v.brier.toFixed(3), v.brierBase.toFixed(3) + ' (base rate)')
+    + row('Odds Brier score (all ' + M.funnel.total + ')', v.brier.toFixed(3), v.brierBase.toFixed(3) + ' (base rate)')
+    + row('Odds AUC (all ' + M.funnel.total + ')', v.auc.toFixed(3), '0.500 (chance)')
     + row('Odds log-loss', v.logLoss.toFixed(3), v.logLossBase.toFixed(3) + ' (base rate)')
-    + '</table><p class="note">Repeated deterministic 5-fold cross-validation on the snapshot itself. The value half is honestly weak — '
-    + 'TVL explains only part of token mcap — which is why every row shows an interval. The odds half beats the base rate clearly.</p>';
+    + row('Odds Brier / AUC, peer universe (' + v.peerN + ')', v.peerBrier.toFixed(3) + ' / ' + v.peerAuc.toFixed(3), 'same folds, launchable peers only')
+    + '</table><p class="note">Repeated deterministic 5-fold cross-validation (4 repeats, ' + v.folds + ' folds) on the snapshot itself; every encoding is fitted inside its fold, so nothing leaks. '
+    + 'The value half is honestly weak — TVL explains only part of token mcap — which is why every row shows an interval. The odds half beats the base rate clearly. '
+    + 'Peer universe = the ' + v.peerN + ' protocols that could launch or did (wrapped/staked/bridged/CEX and versioned re-listings set aside).</p>';
 }
 function cohortTable() {
   return '<table class="mini"><tr><th class="l">Age cohort</th><th>Protocols</th><th>Record a token</th></tr>'
@@ -259,7 +266,7 @@ function sandboxHtml() {
 function modelHtml() {
   return '<div class="grid2">'
     + '<section class="card"><h3>Conditional value fit — log₁₀ mcap vs log₁₀ TVL</h3>'
-    + '<p class="note">Ridge regression on the ' + M.fit.comps + ' protocols recording both a token and a market cap. In-sample R² ' + M.fit.inSampleR2.toFixed(2)
+    + '<p class="note">Huber-robust ridge regression (δ=' + M.fit.huberDelta + ') on the ' + M.fit.comps + ' protocols recording both a token and a market cap. In-sample R² ' + M.fit.inSampleR2.toFixed(2)
     + ', residual σ ' + M.fit.residualSd.toFixed(2) + ' in log₁₀.</p>' + scatterSvg() + '</section>'
     + '<section class="card"><h3>Out-of-sample validation</h3>' + validationTable()
     + '<h3 style="margin-top:18px">Age cohorts</h3>' + cohortTable() + '</section>'
@@ -272,10 +279,11 @@ function modelHtml() {
     + 'products and versioned re-listings are excluded with the watchlist’s own rule — they are not launches still to come. The remaining <b>' + M.funnel.ranked
     + '</b> are all ranked, watchlist included (' + M.funnel.watchlistCovered + '/' + M.funnel.watchlist + '); the $' + (M.floorUsd / 1e6) + 'M floor is a floor, never a ceiling.</p>'
     + '<p><b>Conditional value</b> answers “if a token launched at today’s record, what mcap would peers suggest?”: <code>log₁₀ mcap = '
-    + M.fit.interceptAt10M.toFixed(2) + ' + ' + M.fit.slope.toFixed(2) + '·(log₁₀ TVL − 7) + category effect</code>, fitted by ridge regression (λ=' + M.fit.lambda
-    + ') so thin categories shrink toward no effect, then multiplied by half the clipped 7-day TVL change as a momentum term.</p>'
-    + '<p><b>Launch odds</b> answer “how often do peers like this have a token at all?” from age-cohort × category prevalence, shrunk toward the global '
-    + pct(M.odds.globalRate) + ' rate and combined in logit space. <b>Implied value = conditional × odds</b> is the probability-weighted claim the board ranks by. '
+    + M.fit.interceptAt10M.toFixed(2) + ' + ' + M.fit.slope.toFixed(2) + '·(log₁₀ TVL − 7) + category effect</code>, fitted by Huber-robust ridge regression (λ=' + M.fit.lambda
+    + ', δ=' + M.fit.huberDelta + ') so thin categories shrink toward no effect and giant-mcap outliers cannot drag the slope, then multiplied by half the clipped 7-day TVL change as a momentum term.</p>'
+    + '<p><b>Launch odds</b> answer “how often do peers like this have a token at all?” with a ridge-penalised logistic regression (global rate '
+    + pct(M.odds.globalRate) + ') over log TVL, size percentile within category, fine age cohort, category, chain footprint and count, and 7-day change. '
+    + '<b>Implied value = conditional × odds</b> is the probability-weighted claim the board ranks by. '
     + 'It is this entry’s estimate, never a guarantee, a launch date, or financial advice.</p>'
     + '<p><b>Farm plans</b> are category-aware (LP for DEXs, supply/borrow for lending, vault deposits for curators, real trades for derivatives and prediction markets), '
     + 'sized by TVL tier, costed with per-chain gas ranges, and given a holding period plus an explicit exit rule. Capital at risk is stated up front; '
